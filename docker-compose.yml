@@ -1,0 +1,136 @@
+version: "3.9"
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: medpartners_postgres
+    environment:
+      POSTGRES_USER: medpartners
+      POSTGRES_PASSWORD: medpartners_dev
+      POSTGRES_DB: medpartners
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U medpartners"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - medpartners
+
+  # Redis Cache & Message Broker
+  redis:
+    image: redis:7-alpine
+    container_name: medpartners_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - medpartners
+
+  # FastAPI Application
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: medpartners_app
+    environment:
+      DATABASE_URL: "postgresql://medpartners:medpartners_dev@postgres:5432/medpartners"
+      REDIS_URL: "redis://redis:6379/0"
+      CELERY_BROKER_URL: "redis://redis:6379/1"
+      CELERY_RESULT_BACKEND: "redis://redis:6379/2"
+      ENV: development
+      DEBUG: "true"
+    ports:
+      - "8000:8000"
+    volumes:
+      - .:/app
+      - ./media:/app/media
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    networks:
+      - medpartners
+
+  # Celery Worker (Parsing Tasks)
+  celery_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: medpartners_celery_worker
+    environment:
+      DATABASE_URL: "postgresql://medpartners:medpartners_dev@postgres:5432/medpartners"
+      REDIS_URL: "redis://redis:6379/0"
+      CELERY_BROKER_URL: "redis://redis:6379/1"
+      CELERY_RESULT_BACKEND: "redis://redis:6379/2"
+      ENV: development
+    volumes:
+      - .:/app
+      - ./media:/app/media
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: celery -A celery_app worker --loglevel=info --concurrency=4 -Q parsing,normalization,ocr
+    networks:
+      - medpartners
+
+  # Celery Beat (Scheduler for periodic tasks)
+  celery_beat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: medpartners_celery_beat
+    environment:
+      DATABASE_URL: "postgresql://medpartners:medpartners_dev@postgres:5432/medpartners"
+      REDIS_URL: "redis://redis:6379/0"
+      CELERY_BROKER_URL: "redis://redis:6379/1"
+      CELERY_RESULT_BACKEND: "redis://redis:6379/2"
+      ENV: development
+    volumes:
+      - .:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: celery -A celery_app beat --loglevel=info
+    networks:
+      - medpartners
+
+  # Flower (Celery Monitoring)
+  flower:
+    image: mher/flower:2.0
+    container_name: medpartners_flower
+    environment:
+      CELERY_BROKER_URL: "redis://redis:6379/1"
+      CELERY_RESULT_BACKEND: "redis://redis:6379/2"
+    ports:
+      - "5555:5555"
+    depends_on:
+      - redis
+      - celery_worker
+    networks:
+      - medpartners
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  medpartners:
+    driver: bridge
